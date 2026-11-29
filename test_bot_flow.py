@@ -77,6 +77,7 @@ class BotFlowTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.sent_bodies = []
+        self.callback_edits = []
         self.delete_ok = self.ban_ok = self.unban_ok = self.restrict_ok = self.send_ok = True
         self.admins = {ADMIN}
         bot.db["clean"].clear()
@@ -171,8 +172,13 @@ class BotFlowTest(unittest.TestCase):
         async def noop(*a, **kw):
             return True
 
+        async def edit_reply_markup(*, reply_markup):
+            self.callback_edits.append(reply_markup)
+            return True
+
         cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=who), answer=answer,
-                             message=SimpleNamespace(chat=SimpleNamespace(id=999), edit_reply_markup=noop, reply=noop))
+                             message=SimpleNamespace(chat=SimpleNamespace(id=999),
+                                                     edit_reply_markup=edit_reply_markup, reply=noop))
         handler = {"unban": bot.on_unban, "trust": bot.on_trust, "human": bot.on_human,
                    "unch": bot.on_unban_channel, "forget": bot.on_forget}[data.split(":")[0]]
         asyncio.run(handler(cb))
@@ -725,8 +731,22 @@ class BotFlowTest(unittest.TestCase):
         with patch.object(bot.bot, "unban_chat_sender_chat", AsyncMock(return_value=False)):
             self.assertEqual(self.press(f"unch:{CHAT}:-101:{sid}"), ["Telegram не подтвердил разбан канала"])
         self.assertIn(sid, bot.MEMORY.samples)
+        recovery = self.callback_edits[-1].inline_keyboard
+        self.assertEqual([row[0].callback_data for row in recovery], [f"unch:{CHAT}:-101:{sid}", data])
         self.press(data)
         self.assertNotIn(sid, bot.MEMORY.samples)
+
+    def test_forget_can_retry_after_disk_failure(self):
+        self.spam_command(1, STEALTH)
+        sid = next(iter(bot.MEMORY.samples))
+        data = f"forget:{CHAT}:-101:{sid}"
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            self.assertIn("Образец остался", self.press(data)[0])
+        self.assertIn(sid, bot.MEMORY.samples)
+        self.assertEqual(self.callback_edits, [])
+
+        self.assertIn("Образец спама забыт", self.press(data)[0])
+        self.assertNotIn(sid, bot.load_memory().samples)
 
     def test_manual_channel_learning_can_be_undone_when_ban_fails(self):
         target = raw(1, STEALTH)
@@ -776,6 +796,34 @@ class BotFlowTest(unittest.TestCase):
         asyncio.run(flow())
         self.assertEqual(requested, [first.id, second.id])
 
+    def test_join_wave_ban_survives_inflight_profile_lookup(self):
+        name = "Я живу одна в Москве"
+        first = self.join_msg(1, 90, "Анна", name).new_chat_members[0]
+        second = self.join_msg(2, 91, "Мария", name).new_chat_members[0]
+
+        async def flow():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def fake_profile(user_id, chat_id):
+                if user_id == first.id:
+                    started.set()
+                    await release.wait()
+                return [], []
+
+            with patch.object(bot, "profile_signals", fake_profile):
+                earlier = asyncio.create_task(bot.check_join_name(CHAT, "Чат", first, False))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                try:
+                    self.assertEqual(await bot.check_join_name(CHAT, "Чат", second, False), "ban")
+                finally:
+                    release.set()
+                    verdict = await earlier
+                self.assertEqual(verdict, "ban")
+
+        asyncio.run(flow())
+        self.assertEqual(bot.JOIN_VERDICT[f"{CHAT}:90"][1], "ban")
+        self.assertEqual(self.kinds().count("send"), 1)
+
     def test_failed_join_restriction_does_not_create_challenge(self):
         self.restrict_ok = False
         bot.JOIN_CHECK = True
@@ -795,6 +843,24 @@ class BotFlowTest(unittest.TestCase):
             asyncio.run(bot.on_chat_member(update))
         self.assertEqual(self.kinds(), ["send"])
         self.assertEqual(bot.PENDING, {f"{CHAT}:90": 5000})
+
+    def test_failed_challenge_and_rollback_notify_moderator(self):
+        bot.JOIN_CHECK = True
+        original_send = bot.bot.send_message
+
+        async def send(chat_id, text, **kwargs):
+            if chat_id == CHAT:
+                return False
+            return await original_send(chat_id, text, **kwargs)
+
+        update = self.member_update(90, "Анна", "Иванова")
+        with patch.object(bot.bot, "send_message", send), \
+                patch.object(bot.bot, "restrict_chat_member", AsyncMock(side_effect=[True, False])) as restrict:
+            asyncio.run(bot.on_chat_member(update))
+        self.assertEqual(restrict.await_count, 2)
+        self.assertIn("Telegram подтвердил ограничение", self.last_report)
+        self.assertIn("id 90", self.last_report)
+        self.assertEqual(self.last_markup.inline_keyboard[0][0].callback_data, f"human:{CHAT}:90")
 
     def test_failed_log_destination_does_not_change_route(self):
         self.send_ok = False

@@ -462,9 +462,9 @@ async def answer(cb: CallbackQuery, text: str, *, show_alert: bool = False) -> N
     await telegram_result("ответ на кнопку", cb.answer(text, show_alert=show_alert))
 
 
-async def close_report(cb: CallbackQuery, text: str | None = None) -> None:
+async def close_report(cb: CallbackQuery, text: str | None = None, *, markup: InlineKeyboardMarkup | None = None) -> None:
     if cb.message and hasattr(cb.message, "edit_reply_markup"):
-        await telegram_result("обновление кнопок отчёта", cb.message.edit_reply_markup(reply_markup=None), Message, bool)
+        await telegram_result("обновление кнопок отчёта", cb.message.edit_reply_markup(reply_markup=markup), Message, bool)
         if text:
             await reply(cb.message, text)
 
@@ -524,12 +524,27 @@ def parse_cb(data: str) -> tuple[int, int, list[str]]:
     return int(parts[1]), int(parts[2]), [f for f in (parts[3] if len(parts) > 3 else "").split(",") if f]
 
 
-def forget_samples(fps: list[str]) -> str:
+def forget_samples(fps: list[str]) -> str | None:
+    if not fps:
+        return ""
+    snapshot = MEMORY.samples.copy(), MEMORY.contacts.copy(), MEMORY.names.copy()
     gone = [f for f in fps if MEMORY.forget(f)]
-    if gone:
-        status = "Образец спама забыт" if save_memory() else "Образец убран из памяти до перезапуска"
-        return f" {status}: " + ", ".join("#" + f for f in gone) + "."
-    return ""
+    if not gone:
+        return ""
+    if not save_memory():
+        MEMORY.samples, MEMORY.contacts, MEMORY.names = snapshot
+        return None
+    return " Образец спама забыт: " + ", ".join("#" + f for f in gone) + "."
+
+
+async def finish_undo(cb: CallbackQuery, text: str, chat_id: int, target_id: int, fps: list[str]) -> None:
+    note = forget_samples(fps)
+    if note is None:
+        markup = InlineKeyboardMarkup(inline_keyboard=[button("Забыть образец", "forget", chat_id, target_id, fps)])
+        await close_report(cb, text + " Образец остался в памяти. Повторите удаление после восстановления записи.",
+                           markup=markup)
+    else:
+        await close_report(cb, text + note)
 
 
 async def may_moderate(cb: CallbackQuery, chat_id: int) -> bool:
@@ -554,10 +569,9 @@ async def on_unban(cb: CallbackQuery) -> None:
         await answer(cb, "Telegram не подтвердил разбан", show_alert=True)
         return
     saved = make_trusted(chat_id, user_id)
-    note = forget_samples(fps)
     await answer(cb, "Разбанен. Человек может вернуться в чат по ссылке-приглашению.")
     trust = "добавлен в доверенные" if saved else "добавлен в доверенные до перезапуска"
-    await close_report(cb, f"✅ Разбанен и {trust}." + note)
+    await finish_undo(cb, f"✅ Разбанен и {trust}.", chat_id, user_id, fps)
 
 
 @dp.callback_query(F.data.startswith("trust:"))
@@ -569,10 +583,9 @@ async def on_trust(cb: CallbackQuery) -> None:
         await answer(cb, "Только админы чата могут это делать", show_alert=True)
         return
     saved = make_trusted(chat_id, user_id)
-    note = forget_samples(fps)
     trust = "Участник добавлен в доверенные." if saved else "Участник добавлен в доверенные до перезапуска."
     await answer(cb, trust)
-    await close_report(cb, trust + note)
+    await finish_undo(cb, trust, chat_id, user_id, fps)
 
 
 @dp.callback_query(F.data.startswith("unch:"))
@@ -585,10 +598,15 @@ async def on_unban_channel(cb: CallbackQuery) -> None:
         return
     if not await telegram_result("разбан канала", bot.unban_chat_sender_chat(chat_id, channel_id)):
         await answer(cb, "Telegram не подтвердил разбан канала", show_alert=True)
+        if fps:
+            markup = InlineKeyboardMarkup(inline_keyboard=[
+                button("↩️ Разбанить канал", "unch", chat_id, channel_id, fps),
+                button("Забыть образец", "forget", chat_id, channel_id, fps),
+            ])
+            await close_report(cb, markup=markup)
         return
-    note = forget_samples(fps)
     await answer(cb, "Готово.")
-    await close_report(cb, "✅ Канал разбанен." + note)
+    await finish_undo(cb, "✅ Канал разбанен.", chat_id, channel_id, fps)
 
 
 @dp.callback_query(F.data.startswith("forget:"))
@@ -599,7 +617,11 @@ async def on_forget(cb: CallbackQuery) -> None:
     if not await is_admin(chat_id, cb.from_user.id):
         await answer(cb, "Только админы чата могут забывать образцы", show_alert=True)
         return
-    result = forget_samples(fps).strip() or "Образец уже отсутствует."
+    note = forget_samples(fps)
+    if note is None:
+        await answer(cb, "Не удалось сохранить память. Образец остался, повторите позже.", show_alert=True)
+        return
+    result = note.strip() or "Образец уже отсутствует."
     await answer(cb, result)
     await close_report(cb, result)
 
@@ -920,6 +942,12 @@ async def evaluate_join_name(chat_id: int, chat_title: str | None, u: User, by_a
             pts += sg.points
             reasons.append(sg.why)
         fps += [f for f in pf if f not in fps]
+    # While the profile was loading, another arrival may have banned this user as part of a wave.
+    if key in JOIN_BANS and await asyncio.shield(JOIN_BANS[key]):
+        return "ban"
+    hit = JOIN_VERDICT.get(key)
+    if hit and hit[1] == "ban" and now - hit[0] < 600:
+        return "ban"
     bait = pts >= 25
     if learned or (wave and (bait or emoji >= 2)) or pts >= NAME_BAN_SCORE or (bait and emoji >= 3):
         decision = "ban"
@@ -1018,7 +1046,13 @@ async def start_join_check(chat_id: int, chat_title: str | None, u: User) -> Non
         chat_id, f'<a href="tg://user?id={u.id}">{name}</a>, добро пожаловать! Нажмите кнопку ниже, '
                  f'чтобы писать в чат. Это защита от спам-ботов.', parse_mode="HTML", reply_markup=markup), Message)
     if not sent:  # без подтверждённой кнопки человек может застрять
-        await lift_restriction(chat_id, u.id)
+        if not await lift_restriction(chat_id, u.id):
+            await send_report(
+                chat_id,
+                f"⚠️ Проверка на входе требует внимания\nЧат: {chat_title}\nУчастник: id {u.id}\n"
+                "Telegram подтвердил ограничение, но не подтвердил доставку кнопки и снятие ограничения.",
+                InlineKeyboardMarkup(inline_keyboard=[button("Снять ограничение", "human", chat_id, u.id)]),
+            )
         return
     PENDING[key] = sent.message_id
     task = asyncio.create_task(join_timeout(chat_id, chat_title, u))
