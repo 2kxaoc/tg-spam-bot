@@ -55,16 +55,64 @@ def env_bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes")
 
 
+@contextmanager
+def private_tempfile(path: Path):
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        yield tmp
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("не смог убрать временный файл %s: %s", tmp, e)
+
+
+def prune_log(path: Path, cutoff: float) -> None:
+    """Drop expired records while preserving the original if compaction fails."""
+    removed = False
+    try:
+        if not path.exists():
+            return
+        with private_tempfile(path) as tmp:
+            with path.open("rb") as source, tmp.open("wb") as target:
+                for line in source:
+                    try:
+                        rec = json.loads(line)
+                        ts = rec.get("ts")
+                        if ts is None:  # existing journals stored timestamps in local time
+                            ts = datetime.fromisoformat(rec["time"]).timestamp()
+                        expired = float(ts) < cutoff
+                    except (AttributeError, ValueError, KeyError, TypeError, OverflowError, OSError):
+                        expired = False  # preserve records whose age cannot be established
+                    if expired:
+                        removed = True
+                    else:
+                        target.write(line)
+            if removed:
+                tmp.replace(path)
+    except OSError as e:
+        log.warning("не смог очистить %s: %s", path, e)
+
+
+def prune_logs() -> None:
+    cutoff = time.time() - LOG_RETENTION
+    for path in (JOURNAL_FILE, DIAGNOSTIC_FILE):
+        prune_log(path, cutoff)
+
+
 def log_uncaught_exception(kind, value, traceback) -> None:
     log.error("бот остановился (%s)", kind.__name__)
     sys.__excepthook__(kind, value, traceback)
 
 
-if __name__ == "__main__" and env_bool("BOT_FILE_LOGS", False):
-    DIAGNOSTIC_FILE.parent.mkdir(mode=0o700, exist_ok=True)
-    logging.getLogger().addHandler(DiagnosticLog())
-    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
-    sys.excepthook = log_uncaught_exception
+if __name__ == "__main__":
+    if env_bool("BOT_FILE_LOGS", False):
+        DIAGNOSTIC_FILE.parent.mkdir(mode=0o700, exist_ok=True)
+        logging.getLogger().addHandler(DiagnosticLog())
+        logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+        sys.excepthook = log_uncaught_exception
+    prune_logs()
 
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
@@ -137,19 +185,6 @@ db.setdefault("log_to", {})  # чужие чаты: кому слать отчё
 db.setdefault("first", {})  # когда участник впервые написал «чистое» сообщение (для TRUST_MIN_HOURS)
 
 
-@contextmanager
-def private_tempfile(path: Path):
-    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
-        tmp = Path(handle.name)
-    try:
-        yield tmp
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError as e:
-            log.warning("не смог убрать временный файл %s: %s", tmp, e)
-
-
 def save_json(path: Path, data: dict) -> bool:
     try:
         with private_tempfile(path) as tmp:
@@ -188,47 +223,13 @@ def save_memory() -> bool:
     return save_json(LEARN_FILE, MEMORY.to_dict())
 
 
-# --- Журнал для оценки: каждое полученное сообщение целиком, одной строкой JSON (data/journal.jsonl).
-# Удалённые админами или спамерами сообщения бот потом увидеть не может, поэтому копия пишется сразу. ---
-def prune_log(path: Path, cutoff: float) -> None:
-    """Drop expired records while preserving the original if compaction fails."""
-    removed = False
-    try:
-        if not path.exists():
-            return
-        with private_tempfile(path) as tmp:
-            with path.open("rb") as source, tmp.open("wb") as target:
-                for line in source:
-                    try:
-                        rec = json.loads(line)
-                        ts = rec.get("ts")
-                        if ts is None:  # existing journals stored timestamps in local time
-                            ts = datetime.fromisoformat(rec["time"]).timestamp()
-                        expired = float(ts) < cutoff
-                    except (AttributeError, ValueError, KeyError, TypeError, OverflowError, OSError):
-                        expired = False  # preserve records whose age cannot be established
-                    if expired:
-                        removed = True
-                    else:
-                        target.write(line)
-            if removed:
-                tmp.replace(path)
-    except OSError as e:
-        log.warning("не смог очистить %s: %s", path, e)
-
-
-def prune_logs() -> None:
-    cutoff = time.time() - LOG_RETENTION
-    for path in (JOURNAL_FILE, DIAGNOSTIC_FILE):
-        prune_log(path, cutoff)
-
-
 async def maintain_logs() -> None:
     while True:
         await asyncio.sleep(3600)
         prune_logs()
 
 
+# Удалённые сообщения бот потом увидеть не может, поэтому копия пишется сразу.
 def journal(msg: Message, action: str, v: Verdict | None = None) -> None:
     if str(msg.chat.id) in db["log_to"]:  # чужой чат со своим получателем отчётов: тексты не копим
         return
@@ -611,7 +612,7 @@ async def on_unban_channel(cb: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("forget:"))
 async def on_forget(cb: CallbackQuery) -> None:
-    chat_id, _, fps = parse_cb(cb.data)
+    chat_id, target_id, fps = parse_cb(cb.data)
     if not await may_moderate(cb, chat_id):
         return
     if not await is_admin(chat_id, cb.from_user.id):
@@ -623,7 +624,13 @@ async def on_forget(cb: CallbackQuery) -> None:
         return
     result = note.strip() or "Образец уже отсутствует."
     await answer(cb, result)
-    await close_report(cb, result)
+    current = getattr(cb.message, "reply_markup", None)
+    unban = f"unch:{chat_id}:{target_id}"
+    markup = None
+    if current and any(data == unban or data.startswith(unban + ":") for row in current.inline_keyboard
+                       for item in row if (data := item.callback_data)):
+        markup = InlineKeyboardMarkup(inline_keyboard=[button("↩️ Разбанить канал", "unch", chat_id, target_id)])
+    await close_report(cb, result, markup=markup)
 
 
 async def delete_ids(chat_id: int, ids: list[int]) -> None:
@@ -1030,13 +1037,19 @@ async def start_join_check(chat_id: int, chat_title: str | None, u: User) -> Non
     restricted = await telegram_result("ограничение новичка", bot.restrict_chat_member(
         chat_id, u.id, permissions=MUTED, until_date=until))
     if restricted is None:
+        member = None
         try:
             member = await bot.get_chat_member(chat_id, u.id)
         except Exception as e:
             log.warning("не удалось сверить ограничения новичка %s (%s)", u.id, type(e).__name__)
-            return
         restricted = (isinstance(member, ChatMemberRestricted) and member.is_member and
                       not member.can_send_messages and int(member.until_date.timestamp()) == until)
+        if not restricted:
+            await send_report(
+                chat_id,
+                f"⚠️ Не удалось подтвердить ограничение при входе\nЧат: {chat_title} (id {chat_id})\n"
+                f"Участник: id {u.id}\nПроверьте его права в группе.",
+            )
     if not restricted:
         return
     name = html.escape(full_name(u)) or "участник"
@@ -1298,7 +1311,6 @@ async def on_edit(msg: Message) -> None:
 
 async def main() -> None:
     global BOT_USERNAME
-    prune_logs()
     me = await bot.get_me()
     if not isinstance(me, User):
         raise RuntimeError("Telegram не подтвердил данные бота")

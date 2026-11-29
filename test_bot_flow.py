@@ -162,7 +162,7 @@ class BotFlowTest(unittest.TestCase):
                    reply=raw(target_mid, text, uid=author, chat=chat))
         asyncio.run(bot.manual_spam(cmd))
 
-    def press(self, data, who=ADMIN):
+    def press(self, data, who=ADMIN, markup=None):
         answers = []
 
         async def answer(text=None, **kw):
@@ -178,7 +178,8 @@ class BotFlowTest(unittest.TestCase):
 
         cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=who), answer=answer,
                              message=SimpleNamespace(chat=SimpleNamespace(id=999),
-                                                     edit_reply_markup=edit_reply_markup, reply=noop))
+                                                     edit_reply_markup=edit_reply_markup, reply=noop,
+                                                     reply_markup=markup))
         handler = {"unban": bot.on_unban, "trust": bot.on_trust, "human": bot.on_human,
                    "unch": bot.on_unban_channel, "forget": bot.on_forget}[data.split(":")[0]]
         asyncio.run(handler(cb))
@@ -731,10 +732,11 @@ class BotFlowTest(unittest.TestCase):
         with patch.object(bot.bot, "unban_chat_sender_chat", AsyncMock(return_value=False)):
             self.assertEqual(self.press(f"unch:{CHAT}:-101:{sid}"), ["Telegram не подтвердил разбан канала"])
         self.assertIn(sid, bot.MEMORY.samples)
-        recovery = self.callback_edits[-1].inline_keyboard
-        self.assertEqual([row[0].callback_data for row in recovery], [f"unch:{CHAT}:-101:{sid}", data])
-        self.press(data)
+        recovery = self.callback_edits[-1]
+        self.assertEqual([row[0].callback_data for row in recovery.inline_keyboard], [f"unch:{CHAT}:-101:{sid}", data])
+        self.press(data, markup=recovery)
         self.assertNotIn(sid, bot.MEMORY.samples)
+        self.assertEqual([row[0].callback_data for row in self.callback_edits[-1].inline_keyboard], [f"unch:{CHAT}:-101"])
 
     def test_forget_can_retry_after_disk_failure(self):
         self.spam_command(1, STEALTH)
@@ -861,6 +863,19 @@ class BotFlowTest(unittest.TestCase):
         self.assertIn("Telegram подтвердил ограничение", self.last_report)
         self.assertIn("id 90", self.last_report)
         self.assertEqual(self.last_markup.inline_keyboard[0][0].callback_data, f"human:{CHAT}:90")
+
+    def test_join_restriction_unknown_outcome_notifies_without_rollback(self):
+        bot.JOIN_CHECK = True
+        update = self.member_update(90, "Анна", "Иванова")
+        with patch.object(bot.bot, "restrict_chat_member", AsyncMock(side_effect=TimeoutError)) as restrict, \
+                patch.object(bot.bot, "get_chat_member", AsyncMock(side_effect=TimeoutError)):
+            asyncio.run(bot.on_chat_member(update))
+        self.assertEqual(restrict.await_count, 1)
+        self.assertEqual(bot.PENDING, {})
+        self.assertIn("Не удалось подтвердить ограничение", self.last_report)
+        self.assertIn(f"id {CHAT}", self.last_report)
+        self.assertIn("id 90", self.last_report)
+        self.assertIsNone(self.last_markup)
 
     def test_failed_log_destination_does_not_change_route(self):
         self.send_ok = False
