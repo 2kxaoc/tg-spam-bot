@@ -25,11 +25,29 @@ Python 3.12, [aiogram 3](https://docs.aiogram.dev/). Внешних сервис
    python bot.py
    ```
    Бот работает, пока открыто это окно. Проверка связи и токена: `python check_token.py`.
-7. **Первые дни** держите `DRY_RUN=true`: бот ничего не удаляет, только пишет в отчёт, что бы сделал.
+7. **Первые дни** держите `DRY_RUN=true`: бот пишет в отчёт, что бы сделал.
    Убедились, что он не трогает своих, — поставьте `DRY_RUN=false` и перезапустите.
 
 Для сервера с Linux есть пример службы systemd: `deploy/tg-spam-bot.service` (папка `/opt/spambot`,
 пользователь `spambot`, виртуальное окружение `venv`).
+
+### Запуск в Docker Compose
+
+После создания бота и настройки `.env` запустите из корня репозитория:
+
+```sh
+docker compose up -d --build
+docker compose exec bot tail -n 30 /app/data/bot.log.jsonl
+```
+
+Compose передаёт `.env` контейнеру, а именованный том `bot-data` хранит
+`/app/data`. Запускайте одну копию бота на том. Обычный `docker compose down`
+сохраняет том. При переносе старой установки сначала сохраните её `data/`
+и планируйте перенос отдельно. Образ уже включает зависимости для SOCKS-прокси и Claude.
+
+Диагностика Compose сохраняется в `bot.log.jsonl` в томе. Для просмотра без
+истории можно подключиться через `docker compose attach --no-stdin bot`.
+Docker не сохраняет отдельную копию stdout/stderr.
 
 ## Настройки `.env`
 
@@ -39,7 +57,7 @@ Python 3.12, [aiogram 3](https://docs.aiogram.dev/). Внешних сервис
 | `ADMIN_LOG_CHAT_ID` | пусто | Ваш id: сюда приходят отчёты и кнопки. Очень рекомендуется |
 | `ALLOWED_CHAT_IDS` | пусто | Работать только в этих группах (id через запятую). Пусто = во всех |
 | `WHITELIST_USER_IDS` | пусто | Люди, которых бот никогда не трогает |
-| `DRY_RUN` | `true` в образце | Только отчёты, без удалений и банов |
+| `DRY_RUN` | `true` | Наблюдение. Отчёты и журнал работают, команды и кнопки модерации заблокированы. Получателя отчётов задаёт `ADMIN_LOG_CHAT_ID`. |
 | `SPAM_THRESHOLD` / `BAN_THRESHOLD` | 60 / 80 | Очки для удаления / для мгновенного бана |
 | `BAN_AFTER_STRIKES` | 2 | После скольких удалённых сообщений спорный автор банится |
 | `TRUST_AFTER_MESSAGES` / `TRUST_MIN_HOURS` | 5 / 24 | Когда участник становится «своим» и больше не банится |
@@ -96,8 +114,10 @@ Python 3.12, [aiogram 3](https://docs.aiogram.dev/). Внешних сервис
 - `learned.json` — образцы спама из `/spam`: хэши, id файлов, контакты спамеров. Самих текстов нет.
 - `journal.jsonl` — **журнал: копия каждого полученного сообщения целиком** (текст, имя, логин и id автора,
   счёт и причины). Он нужен, чтобы разбирать ошибки бота: удалённое сообщение потом уже не прочитать.
-  Это личные данные участников вашей группы — храните их бережно.
-  - Очистить: остановите бота и удалите `data/journal.jsonl` (или всю папку `data/`, тогда бот забудет и счётчики).
+  Это личные данные участников вашей группы.
+  - Записи старше 72 часов очищаются при старте и затем каждый час. При использовании Docker
+    та же очистка применяется к диагностическому `bot.log.jsonl`. Для старых записей журнала без Unix-времени
+    используйте тот же часовой пояс процесса, что и при записи. Стейт и выученные образцы сохраняются.
   - Не вести журнал: отдельной настройки пока нет; в `bot.py` в начале функции `journal()` поставьте `return`.
 
 Папка `data/` и `.env` перечислены в `.gitignore` — не выкладывайте их.
@@ -115,6 +135,8 @@ Python 3.12, [aiogram 3](https://docs.aiogram.dev/). Внешних сервис
 python -m unittest
 ```
 Тесты в сеть не ходят и работают во временной папке.
+С Docker те же тесты запускает `make test`. Точка входа для разработки
+и список локальных проверок находятся в [AGENTS.md](AGENTS.md).
 
 ## Лицензия
 
@@ -132,13 +154,16 @@ with an "unban" button.
 
 **Quick start:** create a bot with @BotFather, add it to your group as an admin (delete messages + ban users),
 copy `.env.example` to `.env`, set `BOT_TOKEN` and your own `ADMIN_LOG_CHAT_ID`, then run
-`pip install -r requirements.txt` and `python bot.py`. Keep `DRY_RUN=true` for the first days.
+`pip install -r requirements.txt` and `python bot.py`, or run `docker compose up -d --build` to
+use the persistent `bot-data` volume. `DRY_RUN=true` is the default. It blocks moderation,
+learning, and changes to report routing while allowing observation reports.
 
 **Commands:** `/spam` (reply; delete, ban and learn a fingerprint of the message), `/spamcheck` (reply; show score),
 `/spammemory`, `/setlog` (send this group's reports to the calling admin).
 
-**Privacy:** all state lives in `data/`. `data/journal.jsonl` stores a full copy of every received message
-(text, author name, username, id) for reviewing mistakes; delete the file to clear it. The optional Claude layer
+**Privacy:** all state lives in `data/`. `data/journal.jsonl` records received messages
+(text, author name, username, id) for reviewing mistakes. Journal and Docker diagnostic records older than 72
+hours are purged at startup and hourly. The optional Claude layer
 (`LLM_CHECK`) is **off by default**; when enabled, the text of doubtful newcomer messages is sent to Anthropic.
 
 Tests: `python -m unittest`. License: MIT.

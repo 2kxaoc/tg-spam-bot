@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!bot.py
+!spam_filter.py
+!llm_check.py
+!check_token.py
+!check_llm.py
+!test_*.py
+!fixtures/
+!fixtures/**

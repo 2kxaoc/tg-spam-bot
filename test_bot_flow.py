@@ -3,12 +3,16 @@
 Ни один тест не ходит в сеть: все вызовы bot.bot.* заменены заглушками, Claude — фальшивым клиентом.
 """
 import asyncio
+import json
 import os
 import socket
 import tempfile
 import time
 import unittest
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 
@@ -72,6 +76,7 @@ def raw(msg_id, text, uid=77, chat=CHAT):
 class BotFlowTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        self.delete_ok = self.ban_ok = self.unban_ok = self.restrict_ok = self.send_ok = True
         self.admins = {ADMIN}
         bot.db["clean"].clear()
         bot.db["strikes"].clear()
@@ -97,25 +102,34 @@ class BotFlowTest(unittest.TestCase):
             self.calls.append(("send", chat, text.splitlines()[0]))
             self.last_report = text
             self.last_markup = kw.get("reply_markup")
-            return SimpleNamespace(message_id=5000)
+            return make(5000, text, chat=chat) if self.send_ok else False
 
         async def fake_delete_message(chat, mid):
             self.calls.append(("delete_id", mid))
+            return self.delete_ok
 
         async def fake_ban(chat, user):
             self.calls.append(("ban", user))
+            return self.ban_ok
 
         async def fake_unban(chat, user, **kw):
             self.calls.append(("unban", user))
+            return self.unban_ok
 
         async def fake_restrict(chat, user, permissions, **kw):
             self.calls.append(("restrict", user, permissions.can_send_messages))
+            return self.restrict_ok
 
         async def fake_get_chat(chat_id):
             return SimpleNamespace(bio=self.bio.get(chat_id), personal_chat=None)
 
         async def fake_msg_delete(msg):
             self.calls.append(("delete", msg.message_id))
+            return self.delete_ok
+
+        async def fake_msg_reply(msg, text, **kw):
+            self.calls.append(("reply", msg.message_id, text))
+            return make(5001, text, chat=msg.chat.id)
 
         self.bio = {}
         bot.is_admin = fake_admin
@@ -126,6 +140,7 @@ class BotFlowTest(unittest.TestCase):
         bot.bot.restrict_chat_member = fake_restrict
         bot.bot.get_chat = fake_get_chat
         Message.delete = fake_msg_delete
+        Message.reply = fake_msg_reply
 
     def tearDown(self):
         self.assertEqual(NET_ATTEMPTS, [], "тест ходил в сеть")
@@ -148,13 +163,15 @@ class BotFlowTest(unittest.TestCase):
 
         async def answer(text=None, **kw):
             answers.append(text)
+            return True
 
         async def noop(*a, **kw):
-            return None
+            return True
 
         cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=who), answer=answer,
                              message=SimpleNamespace(chat=SimpleNamespace(id=999), edit_reply_markup=noop, reply=noop))
-        handler = {"unban": bot.on_unban, "trust": bot.on_trust, "human": bot.on_human}[data.split(":")[0]]
+        handler = {"unban": bot.on_unban, "trust": bot.on_trust, "human": bot.on_human,
+                   "unch": bot.on_unban_channel}[data.split(":")[0]]
         asyncio.run(handler(cb))
         return answers
 
@@ -400,7 +417,7 @@ class BotFlowTest(unittest.TestCase):
         self.join(1, 90, *self.SPAM_NAME)
         self.assertIn(("ban", 90), self.calls)
         self.assertIn(("delete", 1), self.calls)                 # «Маришка ... теперь в группе» убрано
-        self.assertIn("вход удалён + БАН", self.last_report)
+        self.assertIn("ник-приманка при входе: БАН", self.last_report)
         self.assertIn("«хочу кекса»", self.last_report)
         self.assertEqual(self.last_markup.inline_keyboard[0][0].callback_data, f"unban:{CHAT}:90")
         asyncio.run(bot.on_chat_member(self.member_update(90, *self.SPAM_NAME)))  # тот же вход вторым путём
@@ -650,6 +667,91 @@ class BotFlowTest(unittest.TestCase):
         bot.db["clean"][f"{CHAT}:94"] = bot.TRUST_AFTER
         self.run_flow([(2, "Есть интересное предложение для всех, пишите @some_offer_x")], uid=94)
         self.assertEqual(sent, [])
+
+    def test_dry_run_blocks_manual_spam_callbacks_and_persistent_changes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "DRY_RUN", True), \
+                patch.object(bot, "DB_FILE", Path(tmp) / "state.json"), \
+                patch.object(bot, "LEARN_FILE", Path(tmp) / "learned.json"):
+            self.spam_command(1, STEALTH)
+            for action in ("unban", "trust", "human", "unch"):
+                self.assertIn("DRY-RUN", self.press(f"{action}:{CHAT}:77")[0])
+            asyncio.run(bot.set_log(make(2, "/setlog", uid=ADMIN)))
+            self.run_flow([(3, "Добрый вечер, всем хороших выходных!"), (4, JOB[0])])
+            self.assertEqual(set(self.kinds()), {"reply", "send"})
+            self.assertIn("DRY-RUN", self.last_report)
+            self.assertEqual(bot.db["clean"][f"{CHAT}:77"], 1)
+            self.assertFalse(bot.db["strikes"])
+            self.assertFalse(bot.db["log_to"])
+            self.assertFalse(bot.MEMORY.samples)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_failed_delete_does_not_record_strike(self):
+        self.delete_ok = False
+        self.run_flow([(1, JOB[0])])
+        self.assertNotIn(f"{CHAT}:77", bot.db["strikes"])
+        self.assertIn("удаление не подтверждено Telegram", self.last_report)
+        self.delete_ok = True
+        self.run_flow([(2, JOB[1])])
+        self.assertEqual(bot.db["strikes"][f"{CHAT}:77"], 1)
+        self.assertNotIn("ban", self.kinds())
+
+    def test_unconfirmed_ban_has_no_unban_button(self):
+        self.ban_ok = False
+        self.run_flow([(1, JOB[0]), (2, JOB[1])])
+        self.assertIn("бан не подтверждён Telegram", self.last_report)
+        self.assertIsNone(self.last_markup)
+
+    def test_failed_unban_does_not_change_trust_or_memory(self):
+        self.spam_command(1, STEALTH)
+        data = self.last_markup.inline_keyboard[0][0].callback_data
+        with patch.object(bot.bot, "unban_chat_member", AsyncMock(side_effect=TimeoutError)):
+            self.assertEqual(self.press(data), ["Telegram не подтвердил разбан"])
+        self.assertFalse(bot.is_trusted(CHAT, 77))
+        self.assertTrue(bot.MEMORY.samples)
+
+    def test_unconfirmed_channel_ban_and_unban_are_reported_accurately(self):
+        self.spam_command(1, STEALTH)
+        sid = next(iter(bot.MEMORY.samples))
+        message = make(2, STEALTH, sender_chat={"id": -101, "type": "channel", "title": "Канал"})
+        with patch.object(bot.bot, "ban_chat_sender_chat", AsyncMock(return_value=False)) as ban_channel:
+            asyncio.run(bot.check(message, edited=False))
+        ban_channel.assert_awaited_once_with(CHAT, -101)
+        self.assertIn("бан не подтверждён Telegram", self.last_report)
+        self.assertIsNone(self.last_markup)
+        with patch.object(bot.bot, "unban_chat_sender_chat", AsyncMock(return_value=False)):
+            self.assertEqual(self.press(f"unch:{CHAT}:-101:{sid}"), ["Telegram не подтвердил разбан канала"])
+        self.assertIn(sid, bot.MEMORY.samples)
+
+    def test_failed_join_restriction_does_not_create_challenge(self):
+        self.restrict_ok = False
+        bot.JOIN_CHECK = True
+        asyncio.run(bot.on_chat_member(self.member_update(90, "Анна", "Иванова")))
+        self.assertEqual(self.kinds(), ["restrict"])
+        self.assertEqual(bot.PENDING, {})
+
+    def test_failed_log_destination_does_not_change_route(self):
+        self.send_ok = False
+        asyncio.run(bot.set_log(make(1, "/setlog", uid=ADMIN)))
+        self.assertFalse(bot.db["log_to"])
+        self.assertIn("Telegram не подтвердил доставку", self.calls[-1][2])
+
+    def test_log_retention_keeps_current_and_unreadable_records(self):
+        now = 1780000000
+        cutoff = now - 3 * 24 * 3600
+        expired = json.dumps({"ts": cutoff - 1}).encode() + b"\n"
+        legacy = json.dumps({"time": datetime.fromtimestamp(cutoff - 10).isoformat()}).encode() + b"\n"
+        boundary = json.dumps({"ts": cutoff}).encode() + b"\n"
+        fresh = json.dumps({"ts": now}).encode() + b"\n"
+        unknown = b"\xff incomplete\n"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot.time, "time", return_value=now):
+            journal = Path(tmp) / "journal.jsonl"
+            diagnostic = Path(tmp) / "bot.log.jsonl"
+            journal.write_bytes(expired + legacy + boundary + fresh + unknown)
+            diagnostic.write_bytes(expired + fresh)
+            with patch.object(bot, "JOURNAL_FILE", journal), patch.object(bot, "DIAGNOSTIC_FILE", diagnostic):
+                bot.prune_logs()
+            self.assertEqual(journal.read_bytes(), boundary + fresh + unknown)
+            self.assertEqual(diagnostic.read_bytes(), fresh)
 
 
 if __name__ == "__main__":
