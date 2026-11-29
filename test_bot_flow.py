@@ -9,7 +9,7 @@ import socket
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -40,7 +40,7 @@ os.environ["ADMIN_LOG_CHAT_ID"] = "999"
 os.environ["DRY_RUN"] = "false"
 
 import bot  # noqa: E402
-from aiogram.types import ChatMemberUpdated, Message  # noqa: E402
+from aiogram.types import ChatMemberRestricted, ChatMemberUpdated, Message  # noqa: E402
 from llm_check import LlmChecker  # noqa: E402
 
 FLAGS_AT_START = {"JOIN_CHECK": bot.JOIN_CHECK, "LLM_CHECK": bot.LLM_CHECK, "LLM": bot.LLM,
@@ -76,6 +76,7 @@ def raw(msg_id, text, uid=77, chat=CHAT):
 class BotFlowTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        self.sent_bodies = []
         self.delete_ok = self.ban_ok = self.unban_ok = self.restrict_ok = self.send_ok = True
         self.admins = {ADMIN}
         bot.db["clean"].clear()
@@ -86,6 +87,7 @@ class BotFlowTest(unittest.TestCase):
         bot.CROWD._items.clear()
         bot.MEMORY.samples.clear()
         bot.MEMORY.contacts.clear()
+        bot.MEMORY.names.clear()
         bot.JOINS.clear()
         bot.PENDING.clear()
         bot.JOIN_VERDICT.clear()
@@ -100,6 +102,7 @@ class BotFlowTest(unittest.TestCase):
 
         async def fake_send(chat, text, **kw):
             self.calls.append(("send", chat, text.splitlines()[0]))
+            self.sent_bodies.append(text)
             self.last_report = text
             self.last_markup = kw.get("reply_markup")
             return make(5000, text, chat=chat) if self.send_ok else False
@@ -171,7 +174,7 @@ class BotFlowTest(unittest.TestCase):
         cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=who), answer=answer,
                              message=SimpleNamespace(chat=SimpleNamespace(id=999), edit_reply_markup=noop, reply=noop))
         handler = {"unban": bot.on_unban, "trust": bot.on_trust, "human": bot.on_human,
-                   "unch": bot.on_unban_channel}[data.split(":")[0]]
+                   "unch": bot.on_unban_channel, "forget": bot.on_forget}[data.split(":")[0]]
         asyncio.run(handler(cb))
         return answers
 
@@ -673,7 +676,7 @@ class BotFlowTest(unittest.TestCase):
                 patch.object(bot, "DB_FILE", Path(tmp) / "state.json"), \
                 patch.object(bot, "LEARN_FILE", Path(tmp) / "learned.json"):
             self.spam_command(1, STEALTH)
-            for action in ("unban", "trust", "human", "unch"):
+            for action in ("unban", "trust", "human", "unch", "forget"):
                 self.assertIn("DRY-RUN", self.press(f"{action}:{CHAT}:77")[0])
             asyncio.run(bot.set_log(make(2, "/setlog", uid=ADMIN)))
             self.run_flow([(3, "Добрый вечер, всем хороших выходных!"), (4, JOB[0])])
@@ -716,11 +719,62 @@ class BotFlowTest(unittest.TestCase):
         with patch.object(bot.bot, "ban_chat_sender_chat", AsyncMock(return_value=False)) as ban_channel:
             asyncio.run(bot.check(message, edited=False))
         ban_channel.assert_awaited_once_with(CHAT, -101)
-        self.assertIn("бан не подтверждён Telegram", self.last_report)
-        self.assertIsNone(self.last_markup)
+        self.assertIn("бан не подтверждён Telegram", self.sent_bodies[-2])
+        data = self.last_markup.inline_keyboard[0][0].callback_data
+        self.assertTrue(data.startswith("forget:"))
         with patch.object(bot.bot, "unban_chat_sender_chat", AsyncMock(return_value=False)):
             self.assertEqual(self.press(f"unch:{CHAT}:-101:{sid}"), ["Telegram не подтвердил разбан канала"])
         self.assertIn(sid, bot.MEMORY.samples)
+        self.press(data)
+        self.assertNotIn(sid, bot.MEMORY.samples)
+
+    def test_manual_channel_learning_can_be_undone_when_ban_fails(self):
+        target = raw(1, STEALTH)
+        target["sender_chat"] = {"id": -101, "type": "channel", "title": "Канал"}
+        with patch.object(bot.bot, "ban_chat_sender_chat", AsyncMock(return_value=False)):
+            asyncio.run(bot.manual_spam(make(2, "/spam", uid=ADMIN, reply=target)))
+        self.assertTrue(bot.MEMORY.samples)
+        data = self.last_markup.inline_keyboard[0][0].callback_data
+        self.assertTrue(data.startswith("forget:"))
+        self.press(data)
+        self.assertFalse(bot.MEMORY.samples)
+
+    def test_confirmed_actions_still_report_when_disk_write_fails(self):
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            self.spam_command(1, STEALTH, author=77)
+            self.assertIn("память не сохранена на диск", self.last_report)
+            self.assertTrue(self.last_markup.inline_keyboard[0][0].callback_data.startswith("unban:"))
+            self.run_flow([(2, STEALTH)], uid=78)
+        self.assertIn(("ban", 78), self.calls)
+        self.assertIn("страйк не сохранён на диск", self.last_report)
+        self.assertTrue(self.last_markup.inline_keyboard[0][0].callback_data.startswith("unban:"))
+
+    def test_simultaneous_join_wave_does_not_repeat_pending_ban(self):
+        first = self.join_msg(1, 90, *self.SPAM_NAME).new_chat_members[0]
+        second = self.join_msg(2, 91, *self.SPAM_NAME_2).new_chat_members[0]
+        requested = []
+
+        async def flow():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def fake_ban(chat_id, user_id):
+                requested.append(user_id)
+                if user_id == first.id and requested.count(first.id) == 1:
+                    started.set()
+                    await release.wait()
+                return True
+
+            with patch.object(bot.bot, "ban_chat_member", fake_ban):
+                earlier = asyncio.create_task(bot.check_join_name(CHAT, "Чат", first, False))
+                await asyncio.wait_for(started.wait(), timeout=1)
+                try:
+                    await asyncio.wait_for(bot.check_join_name(CHAT, "Чат", second, False), timeout=1)
+                finally:
+                    release.set()
+                    await earlier
+
+        asyncio.run(flow())
+        self.assertEqual(requested, [first.id, second.id])
 
     def test_failed_join_restriction_does_not_create_challenge(self):
         self.restrict_ok = False
@@ -728,6 +782,19 @@ class BotFlowTest(unittest.TestCase):
         asyncio.run(bot.on_chat_member(self.member_update(90, "Анна", "Иванова")))
         self.assertEqual(self.kinds(), ["restrict"])
         self.assertEqual(bot.PENDING, {})
+
+    def test_join_restriction_timeout_is_confirmed_by_readback(self):
+        now = 1780000000
+        bot.JOIN_CHECK = True
+        update = self.member_update(90, "Анна", "Иванова")
+        until = datetime.fromtimestamp(now + bot.JOIN_CHECK_HOURS * 3600, timezone.utc)
+        member = ChatMemberRestricted.model_construct(is_member=True, can_send_messages=False, until_date=until)
+        with patch.object(bot.time, "time", return_value=now), \
+                patch.object(bot.bot, "restrict_chat_member", AsyncMock(side_effect=TimeoutError)), \
+                patch.object(bot.bot, "get_chat_member", AsyncMock(return_value=member)):
+            asyncio.run(bot.on_chat_member(update))
+        self.assertEqual(self.kinds(), ["send"])
+        self.assertEqual(bot.PENDING, {f"{CHAT}:90": 5000})
 
     def test_failed_log_destination_does_not_change_route(self):
         self.send_ok = False
@@ -748,10 +815,13 @@ class BotFlowTest(unittest.TestCase):
             diagnostic = Path(tmp) / "bot.log.jsonl"
             journal.write_bytes(expired + legacy + boundary + fresh + unknown)
             diagnostic.write_bytes(expired + fresh)
+            journal.chmod(0o600)
             with patch.object(bot, "JOURNAL_FILE", journal), patch.object(bot, "DIAGNOSTIC_FILE", diagnostic):
                 bot.prune_logs()
             self.assertEqual(journal.read_bytes(), boundary + fresh + unknown)
             self.assertEqual(diagnostic.read_bytes(), fresh)
+            if os.name == "posix":
+                self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

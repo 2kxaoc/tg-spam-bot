@@ -6,15 +6,16 @@ import os
 import socket
 import sys
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from weakref import WeakValueDictionary
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
-from aiogram.types import (CallbackQuery, ChatMemberUpdated, ChatPermissions, InlineKeyboardButton,
+from aiogram.types import (CallbackQuery, ChatMemberRestricted, ChatMemberUpdated, ChatPermissions, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message, User)
 from dotenv import load_dotenv
 
@@ -25,13 +26,50 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("spambot")
 
-TOKEN = os.getenv("BOT_TOKEN")
-if not TOKEN:
-    sys.exit("Не задан BOT_TOKEN. Впишите токен от @BotFather в файл .env (не в .env.example).")
+JOURNAL_FILE = Path("data/journal.jsonl")
+DIAGNOSTIC_FILE = Path("data/bot.log.jsonl")
+LOG_RETENTION = 3 * 24 * 3600
+
+
+class DiagnosticLog(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.secrets = tuple(value for name in ("BOT_TOKEN", "ANTHROPIC_API_KEY", "PROXY_URL")
+                             if (value := os.getenv(name)))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+            for secret in self.secrets:
+                message = message.replace(secret, "[скрыто]")
+            entry = {"ts": record.created, "level": record.levelname, "message": message}
+            if record.exc_info:
+                entry["error"] = record.exc_info[0].__name__
+            with DIAGNOSTIC_FILE.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            self.handleError(record)
 
 
 def env_bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes")
+
+
+def log_uncaught_exception(kind, value, traceback) -> None:
+    log.error("бот остановился (%s)", kind.__name__)
+    sys.__excepthook__(kind, value, traceback)
+
+
+if __name__ == "__main__" and env_bool("BOT_FILE_LOGS", False):
+    DIAGNOSTIC_FILE.parent.mkdir(mode=0o700, exist_ok=True)
+    logging.getLogger().addHandler(DiagnosticLog())
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+    sys.excepthook = log_uncaught_exception
+
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    log.error("Не задан BOT_TOKEN. Впишите токен от @BotFather в файл .env.")
+    sys.exit(1)
 
 
 def env_ids(name: str) -> set[int]:
@@ -91,7 +129,7 @@ if LLM_CHECK:
 
 # --- Хранилище: «чистые» сообщения (доверие) и страйки (удалённый спам) по каждому участнику ---
 DB_FILE = Path("data/state.json")
-DB_FILE.parent.mkdir(exist_ok=True)
+DB_FILE.parent.mkdir(mode=0o700, exist_ok=True)
 db: dict[str, dict[str, int]] = {"clean": {}, "strikes": {}, "log_to": {}, "first": {}}
 if DB_FILE.exists():
     db.update(json.loads(DB_FILE.read_text("utf-8")))
@@ -99,11 +137,32 @@ db.setdefault("log_to", {})  # чужие чаты: кому слать отчё
 db.setdefault("first", {})  # когда участник впервые написал «чистое» сообщение (для TRUST_MIN_HOURS)
 
 
-def save_db() -> None:
-    if not DRY_RUN:
-        tmp = DB_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(db), "utf-8")
-        tmp.replace(DB_FILE)
+@contextmanager
+def private_tempfile(path: Path):
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        yield tmp
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("не смог убрать временный файл %s: %s", tmp, e)
+
+
+def save_json(path: Path, data: dict) -> bool:
+    try:
+        with private_tempfile(path) as tmp:
+            tmp.write_text(json.dumps(data), "utf-8")
+            tmp.replace(path)
+    except OSError as e:
+        log.error("не удалось сохранить %s (%s)", path, type(e).__name__)
+        return False
+    return True
+
+
+def save_db() -> bool:
+    return not DRY_RUN and save_json(DB_FILE, db)
 
 
 # --- Память о спаме, отмеченном админами (/spam): отпечатки текста, файлы, контакты. Тексты не хранятся. ---
@@ -125,59 +184,37 @@ def load_memory() -> SpamMemory:
 MEMORY = load_memory()
 
 
-def save_memory() -> None:
-    tmp = LEARN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(MEMORY.to_dict()), "utf-8")
-    tmp.replace(LEARN_FILE)
+def save_memory() -> bool:
+    return save_json(LEARN_FILE, MEMORY.to_dict())
 
 
 # --- Журнал для оценки: каждое полученное сообщение целиком, одной строкой JSON (data/journal.jsonl).
 # Удалённые админами или спамерами сообщения бот потом увидеть не может, поэтому копия пишется сразу. ---
-JOURNAL_FILE = Path("data/journal.jsonl")
-DIAGNOSTIC_FILE = Path("data/bot.log.jsonl")
-LOG_RETENTION = 3 * 24 * 3600
-
-
-class DiagnosticLog(logging.Handler):
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            entry = {"ts": record.created, "level": record.levelname, "message": record.getMessage()}
-            with DIAGNOSTIC_FILE.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except OSError:
-            self.handleError(record)
-
-
 def prune_log(path: Path, cutoff: float) -> None:
     """Drop expired records while preserving the original if compaction fails."""
-    tmp = path.with_suffix(".tmp")
     removed = False
     try:
         if not path.exists():
             return
-        with path.open("rb") as source, tmp.open("wb") as target:
-            for line in source:
-                try:
-                    rec = json.loads(line)
-                    ts = rec.get("ts")
-                    if ts is None:  # existing journals stored timestamps in local time
-                        ts = datetime.fromisoformat(rec["time"]).timestamp()
-                    expired = float(ts) < cutoff
-                except (AttributeError, ValueError, KeyError, TypeError, OverflowError, OSError):
-                    expired = False  # preserve records whose age cannot be established
-                if expired:
-                    removed = True
-                else:
-                    target.write(line)
-        if removed:
-            tmp.replace(path)
+        with private_tempfile(path) as tmp:
+            with path.open("rb") as source, tmp.open("wb") as target:
+                for line in source:
+                    try:
+                        rec = json.loads(line)
+                        ts = rec.get("ts")
+                        if ts is None:  # existing journals stored timestamps in local time
+                            ts = datetime.fromisoformat(rec["time"]).timestamp()
+                        expired = float(ts) < cutoff
+                    except (AttributeError, ValueError, KeyError, TypeError, OverflowError, OSError):
+                        expired = False  # preserve records whose age cannot be established
+                    if expired:
+                        removed = True
+                    else:
+                        target.write(line)
+            if removed:
+                tmp.replace(path)
     except OSError as e:
         log.warning("не смог очистить %s: %s", path, e)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError as e:
-            log.warning("не смог убрать временный файл %s: %s", tmp, e)
 
 
 def prune_logs() -> None:
@@ -249,12 +286,12 @@ def count_clean(chat_id: int, user_id: int) -> None:
         save_db()
 
 
-def make_trusted(chat_id: int, user_id: int) -> None:
+def make_trusted(chat_id: int, user_id: int) -> bool:
     key = k(chat_id, user_id)
     db["clean"][key] = max(db["clean"].get(key, 0), TRUST_AFTER)
     db["first"].pop(key, None)
     db["strikes"].pop(key, None)
-    save_db()
+    return save_db()
 
 
 # Подключение к Telegram: только IPv4 (IPv6 до api.telegram.org у некоторых провайдеров рвётся),
@@ -410,6 +447,9 @@ async def telegram_result(action, request, *expected):
         return None
     if (bool in expected and result is True) or (Message in expected and isinstance(result, Message)):
         return result
+    if bool in expected and result is False:
+        log.warning("Telegram: %s отклонено", action)
+        return False
     log.warning("Telegram: %s не подтверждено (неожиданный ответ)", action)
     return None
 
@@ -445,8 +485,17 @@ def button(text: str, prefix: str, chat_id: int, target_id: int, fps: list[str] 
         fps.pop()
     if fps:
         data += ":" + ",".join(fps)
-        text += " и забыть образец"
+        if prefix != "forget":
+            text += " и забыть образец"
     return [InlineKeyboardButton(text=text, callback_data=data)]
+
+
+async def report_channel_undo(chat_id: int, channel_id: int, title: str, banned: bool, fps: list[str]) -> None:
+    if DRY_RUN or not (banned or fps):
+        return
+    text, action = ("↩️ Разбанить канал", "unch") if banned else ("Забыть образец", "forget")
+    markup = InlineKeyboardMarkup(inline_keyboard=[button(text, action, chat_id, channel_id, fps)])
+    await send_report(chat_id, f"Если канал «{title}» отмечен по ошибке:", markup)
 
 
 async def report(msg: Message, user: User | None, text: str, v: Verdict, action: str, unban_button: bool = False,
@@ -478,8 +527,8 @@ def parse_cb(data: str) -> tuple[int, int, list[str]]:
 def forget_samples(fps: list[str]) -> str:
     gone = [f for f in fps if MEMORY.forget(f)]
     if gone:
-        save_memory()
-        return " Образец спама забыт: " + ", ".join("#" + f for f in gone) + "."
+        status = "Образец спама забыт" if save_memory() else "Образец убран из памяти до перезапуска"
+        return f" {status}: " + ", ".join("#" + f for f in gone) + "."
     return ""
 
 
@@ -504,10 +553,11 @@ async def on_unban(cb: CallbackQuery) -> None:
     if not await telegram_result("разбан участника", bot.unban_chat_member(chat_id, user_id, only_if_banned=True)):
         await answer(cb, "Telegram не подтвердил разбан", show_alert=True)
         return
-    make_trusted(chat_id, user_id)  # делаем участника «проверенным», чтобы бот больше его не трогал
+    saved = make_trusted(chat_id, user_id)
     note = forget_samples(fps)
     await answer(cb, "Разбанен. Человек может вернуться в чат по ссылке-приглашению.")
-    await close_report(cb, "✅ Разбанен и добавлен в доверенные." + note)
+    trust = "добавлен в доверенные" if saved else "добавлен в доверенные до перезапуска"
+    await close_report(cb, f"✅ Разбанен и {trust}." + note)
 
 
 @dp.callback_query(F.data.startswith("trust:"))
@@ -518,10 +568,11 @@ async def on_trust(cb: CallbackQuery) -> None:
     if not await is_admin(chat_id, cb.from_user.id):
         await answer(cb, "Только админы чата могут это делать", show_alert=True)
         return
-    make_trusted(chat_id, user_id)
+    saved = make_trusted(chat_id, user_id)
     note = forget_samples(fps)
-    await answer(cb, "Готово. Бот больше не будет считать этого участника новичком.")
-    await close_report(cb, "✅ Участник добавлен в доверенные." + note)
+    trust = "Участник добавлен в доверенные." if saved else "Участник добавлен в доверенные до перезапуска."
+    await answer(cb, trust)
+    await close_report(cb, trust + note)
 
 
 @dp.callback_query(F.data.startswith("unch:"))
@@ -538,6 +589,19 @@ async def on_unban_channel(cb: CallbackQuery) -> None:
     note = forget_samples(fps)
     await answer(cb, "Готово.")
     await close_report(cb, "✅ Канал разбанен." + note)
+
+
+@dp.callback_query(F.data.startswith("forget:"))
+async def on_forget(cb: CallbackQuery) -> None:
+    chat_id, _, fps = parse_cb(cb.data)
+    if not await may_moderate(cb, chat_id):
+        return
+    if not await is_admin(chat_id, cb.from_user.id):
+        await answer(cb, "Только админы чата могут забывать образцы", show_alert=True)
+        return
+    result = forget_samples(fps).strip() or "Образец уже отсутствует."
+    await answer(cb, result)
+    await close_report(cb, result)
 
 
 async def delete_ids(chat_id: int, ids: list[int]) -> None:
@@ -627,15 +691,13 @@ async def manual_spam(msg: Message) -> None:
         if ln.sample_id:
             fps.append(ln.sample_id)
             notes.append(f"запомнил шаблон ника #{ln.sample_id}")
-    if fps:
-        save_memory()
+    if fps and not save_memory():
+        notes.append("память не сохранена на диск")
     verdict = Verdict(score=0, reasons=notes)
     journal(target, "вручную /spam", verdict)
     if sc:  # сообщение «от имени канала»
         await report(msg, author, f"[канал «{sc.title}» @{sc.username or '-'}, id {sc.id}]\n{text}", verdict, action)
-        if banned:
-            await send_report(msg.chat.id, f"Если канал «{sc.title}» отмечен по ошибке:", InlineKeyboardMarkup(
-                inline_keyboard=[button("↩️ Разбанить канал", "unch", msg.chat.id, sc.id, fps)]))
+        await report_channel_undo(msg.chat.id, sc.id, sc.title, banned, fps)
     else:
         await report(msg, author, text, verdict, action, unban_button=banned, trust_button=deleted and bool(fps), fps=fps)
     await delete(msg)  # саму команду тоже убираем
@@ -655,13 +717,14 @@ async def manual_spam_join(msg: Message, target: Message) -> None:
             await report(msg, m, f"[вход в чат: {full_name(m)}]", Verdict(), action)
             continue
         learned = MEMORY.learn_name(full_name(m), msg.chat.id, exclude=exclude)
-        if learned.sample_id:
-            save_memory()
         fps = [learned.sample_id] if learned.sample_id else []
         note = (f"запомнил шаблон ника #{learned.sample_id}" if learned.name
                 else f"запомнил контакты из ника #{learned.sample_id}" if learned.sample_id
                 else "шаблон ника не запомнен: после имени меньше трёх слов")
-        verdict = Verdict(score=0, reasons=["отмечено админом (/spam на вход в чат)", note])
+        reasons = ["отмечено админом (/spam на вход в чат)", note]
+        if fps and not save_memory():
+            reasons.append("память не сохранена на диск")
+        verdict = Verdict(score=0, reasons=reasons)
         if banned:
             JOIN_VERDICT[k(msg.chat.id, m.id)] = (time.time(), "ban")
         await report(msg, m, f"[вход в чат: {full_name(m)}]", verdict, action,
@@ -681,7 +744,7 @@ async def set_log(msg: Message) -> None:
     if not msg.from_user or not await is_admin(msg.chat.id, msg.from_user.id):
         return
     if DRY_RUN:
-        await reply(msg, "DRY-RUN: получатель не изменён. Для отчётов в этом режиме задайте ADMIN_LOG_CHAT_ID.")
+        await reply(msg, "DRY-RUN: получатель не изменён. Получатель по умолчанию задаётся в ADMIN_LOG_CHAT_ID.")
         return
     sent = await telegram_result("проверка получателя отчётов", bot.send_message(
         msg.from_user.id, f"Проверка личного чата для отчётов по группе «{msg.chat.title}»."), Message)
@@ -689,8 +752,10 @@ async def set_log(msg: Message) -> None:
         await reply(msg, "Telegram не подтвердил доставку. Откройте личный чат с ботом и повторите /setlog.")
         return
     db["log_to"][str(msg.chat.id)] = msg.from_user.id
-    save_db()
-    await reply(msg, "Готово: отчёты по этому чату теперь приходят вам в личные сообщения.")
+    if save_db():
+        await reply(msg, "Готово: отчёты по этому чату теперь приходят вам в личные сообщения.")
+    else:
+        await reply(msg, "Получатель изменён до перезапуска: маршрут не сохранился на диск.")
 
 
 # --- /spamcheck в ответ на сообщение: показать счёт (для админов, удобно для настройки) ---
@@ -756,9 +821,7 @@ async def check_as_channel(msg: Message) -> None:
         banned = DRY_RUN or await telegram_result("бан канала", bot.ban_chat_sender_chat(msg.chat.id, sc.id)) is True
     action = "от имени канала: " + moderation_status(deleted=deleted, banned=banned)
     await report(msg, msg.from_user, f"[канал «{sc.title}» @{sc.username or '-'}, id {sc.id}]\n{full}", v, action)
-    if banned and not DRY_RUN:
-        await send_report(msg.chat.id, f"Если канал «{sc.title}» задет по ошибке:", InlineKeyboardMarkup(
-            inline_keyboard=[button("↩️ Разбанить канал", "unch", msg.chat.id, sc.id, fps)]))
+    await report_channel_undo(msg.chat.id, sc.id, sc.title, bool(banned), fps)
 
 
 # --- Вход бот-аккаунтов: спамеры заводят в чат своих ботов. Баним любого бота, которого не привёл админ ---
@@ -781,6 +844,7 @@ PENDING: dict[str, int] = {}  # "чат:участник" -> id сообщени
 JOIN_VERDICT: dict[str, tuple[float, str | None]] = {}  # "чат:участник" -> (когда, решение): вход приходит дважды
 JOIN_MSGS: dict[str, tuple[float, int]] = {}  # "чат:участник" -> служебное «... теперь в группе» (убрать при волне)
 JOIN_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+JOIN_BANS: dict[str, asyncio.Task[bool]] = {}
 
 
 def _trim(store: dict, now: float, age: float) -> None:
@@ -798,6 +862,24 @@ async def check_join_name(chat_id: int, chat_title: str | None, u: User, by_admi
     lock = JOIN_LOCKS.setdefault(k(chat_id, u.id), asyncio.Lock())
     async with lock:
         return await evaluate_join_name(chat_id, chat_title, u, by_admin, msg_id)
+
+
+async def ban_joining(chat_id: int, user_id: int, now: float) -> bool:
+    key = k(chat_id, user_id)
+    if key in JOIN_BANS:
+        return await asyncio.shield(JOIN_BANS[key])
+    hit = JOIN_VERDICT.get(key)
+    if hit and hit[1] == "ban" and now - hit[0] < 600:
+        return True
+    task = asyncio.create_task(ban(chat_id, user_id))
+    JOIN_BANS[key] = task
+    try:
+        banned = await task
+        if banned:
+            JOIN_VERDICT[key] = (now, "ban")
+        return banned
+    finally:
+        del JOIN_BANS[key]
 
 
 async def evaluate_join_name(chat_id: int, chat_title: str | None, u: User, by_admin: bool,
@@ -851,7 +933,7 @@ async def evaluate_join_name(chat_id: int, chat_title: str | None, u: User, by_a
     who = f"{name} (id {u.id}" + (f", @{u.username}" if u.username else "") + ")"
     banned = None
     if decision == "ban":
-        banned = DRY_RUN or await ban(chat_id, u.id)
+        banned = DRY_RUN or await ban_joining(chat_id, u.id, now)
     effective = None if DRY_RUN else ("ban" if banned else "delete")
     _trim(JOIN_VERDICT, now, 600)
     JOIN_VERDICT[key] = (now, effective)
@@ -869,10 +951,9 @@ async def evaluate_join_name(chat_id: int, chat_title: str | None, u: User, by_a
         for uid, cid in wave:  # волна: первые аккаунты с тем же шаблоном тоже баним и убираем их «теперь в группе»
             wk = k(cid, uid)
             prev = JOIN_VERDICT.get(wk)
-            if (prev and prev[1] == "ban") or is_trusted(cid, uid):
+            if wk in JOIN_BANS or (prev and prev[1] == "ban") or is_trusted(cid, uid):
                 continue
-            if await ban(cid, uid):
-                JOIN_VERDICT[wk] = (now, "ban")
+            if await ban_joining(cid, uid, now):
                 earlier.append((uid, cid))
             if wk in JOIN_MSGS:
                 await delete_ids(cid, [JOIN_MSGS.pop(wk)[1]])
@@ -917,8 +998,17 @@ async def start_join_check(chat_id: int, chat_title: str | None, u: User) -> Non
     if DRY_RUN or not in_scope(chat_id):
         return
     key = k(chat_id, u.id)
+    until = int(time.time()) + JOIN_CHECK_HOURS * 3600
     restricted = await telegram_result("ограничение новичка", bot.restrict_chat_member(
-        chat_id, u.id, permissions=MUTED, until_date=int(time.time()) + JOIN_CHECK_HOURS * 3600))
+        chat_id, u.id, permissions=MUTED, until_date=until))
+    if restricted is None:
+        try:
+            member = await bot.get_chat_member(chat_id, u.id)
+        except Exception as e:
+            log.warning("не удалось сверить ограничения новичка %s (%s)", u.id, type(e).__name__)
+            return
+        restricted = (isinstance(member, ChatMemberRestricted) and member.is_member and
+                      not member.can_send_messages and int(member.until_date.timestamp()) == until)
     if not restricted:
         return
     name = html.escape(full_name(u)) or "участник"
@@ -1144,14 +1234,17 @@ async def check(msg: Message, edited: bool) -> None:
     strikes = db["strikes"].get(key, 0) + int(deleted)
     do_ban = BAN_SPAMMERS and (flood_ban or (not trusted and
                (v.should_ban or (deleted and strikes >= BAN_AFTER_STRIKES))))
+    stored = True
     if deleted and not DRY_RUN:
         db["strikes"][key] = strikes
-        save_db()
+        stored = save_db()
 
     banned = (DRY_RUN or await ban(msg.chat.id, user.id)) if do_ban else None
     action = moderation_status(deleted=deleted, banned=banned)
     if deleted and not banned:
         action += f" (предупреждение {strikes}/{BAN_AFTER_STRIKES})"
+    if not stored:
+        action += " (страйк не сохранён на диск)"
     await report(msg, user, full, v, action, unban_button=bool(banned), trust_button=deleted and bool(fps), fps=fps)
     if repeat_hit:  # убираем и прошлые похожие сообщения этого участника
         await delete_ids(msg.chat.id, [i for i in earlier if i])
@@ -1171,8 +1264,6 @@ async def on_edit(msg: Message) -> None:
 
 async def main() -> None:
     global BOT_USERNAME
-    if env_bool("BOT_FILE_LOGS", False):
-        log.addHandler(DiagnosticLog())
     prune_logs()
     me = await bot.get_me()
     if not isinstance(me, User):
@@ -1200,8 +1291,5 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except Exception as e:
-        log.error("бот остановился (%s)", type(e).__name__)
-        raise
     finally:
         save_db()
