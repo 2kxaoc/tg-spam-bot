@@ -1,0 +1,24 @@
+services:
+  bot:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - ${BOT_ENV_FILE:-.env}
+    environment:
+      BOT_FILE_LOGS: "true"
+    volumes:
+      - bot-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      driver: "none"
+
+volumes:
+  bot-data:
