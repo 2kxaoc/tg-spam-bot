@@ -40,6 +40,7 @@ os.environ["ADMIN_LOG_CHAT_ID"] = "999"
 os.environ["DRY_RUN"] = "false"
 
 import bot  # noqa: E402
+from aiogram.methods import GetMe  # noqa: E402
 from aiogram.types import ChatMemberRestricted, ChatMemberUpdated, Message  # noqa: E402
 from llm_check import LlmChecker  # noqa: E402
 
@@ -677,6 +678,15 @@ class BotFlowTest(unittest.TestCase):
         bot.db["clean"][f"{CHAT}:94"] = bot.TRUST_AFTER
         self.run_flow([(2, "Есть интересное предложение для всех, пишите @some_offer_x")], uid=94)
         self.assertEqual(sent, [])
+
+    def test_main_accepts_the_get_me_model_used_by_aiogram(self):
+        identity = GetMe.__returning__.model_construct(username="sample_moderator_bot")
+        with patch.object(bot.bot, "get_me", new=AsyncMock(return_value=identity)), \
+                patch.object(bot.dp, "start_polling", new_callable=AsyncMock) as start_polling, \
+                patch.object(bot, "BOT_USERNAME", None), patch.object(bot, "LOG_CHAT", None):
+            asyncio.run(bot.main())
+            self.assertEqual(bot.BOT_USERNAME, identity.username)
+        start_polling.assert_awaited_once()
 
     def test_dry_run_blocks_manual_spam_callbacks_and_persistent_changes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bot, "DRY_RUN", True), \

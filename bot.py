@@ -1312,7 +1312,7 @@ async def on_edit(msg: Message) -> None:
 async def main() -> None:
     global BOT_USERNAME
     me = await bot.get_me()
-    if not isinstance(me, User):
+    if not me.username:
         raise RuntimeError("Telegram не подтвердил данные бота")
     BOT_USERNAME = me.username
     log.info("Бот @%s запущен%s", me.username, " (DRY_RUN: только логирует)" if DRY_RUN else "")
